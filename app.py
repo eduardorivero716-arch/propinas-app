@@ -69,20 +69,15 @@ Almacenamiento permanente automático (opcional): Supabase
 Sin esto, usuarios, porcentajes, montos de Bachero y correos se guardan en un archivo que
 Streamlit Cloud borra al reiniciar. Con Supabase quedan guardados por sucursal.
 
-1) En Supabase > SQL Editor ejecuta:
-
-    create table if not exists propinas_users (
-      username text primary key,
-      data jsonb not null default '{}'::jsonb
-    );
-    alter table propinas_users enable row level security;   -- sin políticas: solo entra la clave de servicio
+1) En Supabase > SQL Editor ejecuta el contenido del archivo supabase_setup.sql (crea la tabla propinas_users,
+   protegida: solo entra la clave de servicio).
 
 2) En Settings > Secrets agrega (usa la clave "service_role", es SECRETA: nunca la subas a GitHub):
 
     [supabase]
     url   = "https://TU-PROYECTO.supabase.co"
-    key   = "clave-service-role"
-    table = "propinas_users"      # opcional
+    key   = "clave-service-role"    # o la clave secreta nueva (sb_secret_...)
+    table = "propinas_users"        # opcional
 
 Cada sucursal guarda su propio registro: contraseña (hash), estado, porcentajes, montos de Bachero
 y correos de sus colaboradores. Nada se comparte entre sucursales.
@@ -636,6 +631,8 @@ def _remote_cfg():
         return None
     cfg = dict(cfg)
     url = str(cfg.get("url", "")).strip().rstrip("/")
+    if url.endswith("/rest/v1"):  # por si se pegó la URL completa de la API
+        url = url[: -len("/rest/v1")]
     key = str(cfg.get("key", "")).strip()
     table = str(cfg.get("table", "propinas_users")).strip()
     local = url.startswith(("http://127.0.0.1", "http://localhost"))
@@ -650,11 +647,13 @@ def storage_mode() -> str:
 
 @st.cache_resource
 def _db_cache() -> dict:
-    return {"lock": threading.Lock(), "data": None, "ts": 0.0, "error": None}
+    return {"lock": threading.Lock(), "data": None, "ts": 0.0, "fail_ts": 0.0, "error": None}
 
 
 def _remote_request(cfg: dict, method: str, query: str = "", body=None, prefer: str | None = None):
-    headers = {"apikey": cfg["key"], "Authorization": f"Bearer {cfg['key']}", "Accept": "application/json"}
+    headers = {"apikey": cfg["key"], "Accept": "application/json"}
+    if not cfg["key"].startswith("sb_"):  # las claves nuevas (sb_secret_...) no son JWT: solo van en "apikey"
+        headers["Authorization"] = f"Bearer {cfg['key']}"
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -676,7 +675,10 @@ def _remote_request(cfg: dict, method: str, query: str = "", body=None, prefer: 
 
 
 def _read_overlay() -> dict:
-    """Datos por sucursal (clave = usuario). Lee de Supabase (con caché de unos segundos) o del archivo JSON."""
+    """Datos por sucursal (clave = usuario).
+    Con Supabase configurado, SIEMPRE manda Supabase: nunca se lee el archivo local (podría tener datos viejos,
+    como contraseñas antiguas). Si Supabase no responde se usa la última lectura buena; si no hay ninguna,
+    se devuelve vacío y storage_ready() es False (los accesos de sucursal se bloquean en vez de usar datos viejos)."""
     cfg = _remote_cfg()
     if cfg is None:
         return _read_file_overlay()
@@ -684,19 +686,31 @@ def _read_overlay() -> dict:
     with cache["lock"]:
         if cache["data"] is not None and now - cache["ts"] < REMOTE_CACHE_TTL:
             return copy.deepcopy(cache["data"])
+        if cache["data"] is None and now - cache["fail_ts"] < REMOTE_CACHE_TTL:
+            return {}  # falló hace instantes: no reintentar en cada clic
     try:
         rows = _remote_request(cfg, "GET", "?select=username,data") or []
-        data = {str(r["username"]).lower(): r["data"] for r in rows if isinstance(r.get("data"), dict)}
-        error = None
+        data = {str(r["username"]).lower(): r["data"] for r in rows
+                if isinstance(r.get("data"), dict) and not str(r["username"]).startswith("__")}
     except (OSError, KeyError, TypeError, AttributeError) as e:
-        error = str(e)
         with cache["lock"]:
-            data = cache["data"]
-        if data is None:  # sin lectura previa: lo único disponible es el archivo local
-            data = _read_file_overlay()
+            cache["error"], cache["fail_ts"] = str(e), now
+            stale = cache["data"]
+            if stale is not None:
+                cache["ts"] = now
+                return copy.deepcopy(stale)
+        return {}
     with cache["lock"]:
-        cache["data"], cache["ts"], cache["error"] = data, now, error
+        cache["data"], cache["ts"], cache["fail_ts"], cache["error"] = data, now, 0.0, None
     return copy.deepcopy(data)
+
+
+def storage_ready() -> bool:
+    """False si Supabase está configurado pero todavía no se pudo leer ni una vez."""
+    if _remote_cfg() is None:
+        return True
+    _read_overlay()
+    return _db_cache()["data"] is not None
 
 
 def storage_error() -> str | None:
@@ -716,8 +730,10 @@ def _update_overlay(uname: str, fields: dict | None = None, fn=None) -> None:
         rows = _remote_request(cfg, "GET", f"?username=eq.{quote(uname, safe='')}&select=data") or []
         rec = dict(rows[0]["data"]) if rows and isinstance(rows[0].get("data"), dict) else {}
         rec.update(fn(rec) if fn else fields)
-        _remote_request(cfg, "POST", "?on_conflict=username", [{"username": uname, "data": rec}],
-                        prefer="resolution=merge-duplicates,return=minimal")
+        saved = _remote_request(cfg, "POST", "?on_conflict=username", [{"username": uname, "data": rec}],
+                                prefer="resolution=merge-duplicates,return=representation")
+        if not saved:  # Supabase no devolvió la fila guardada: no se puede asegurar que quedó escrita
+            raise OSError("Supabase no confirmó el guardado")
         cache = _db_cache()
         with cache["lock"]:
             cache["ts"] = 0.0  # fuerza releer en la próxima consulta
@@ -733,6 +749,62 @@ def remote_health() -> str | None:
         return None
     except OSError as e:
         return str(e)
+
+
+def remote_selftest() -> list:
+    """Prueba paso a paso la conexión: leer, escribir, releer y borrar un registro de prueba.
+    Devuelve [(ok, mensaje)]. No toca los datos de ninguna sucursal."""
+    cfg = _remote_cfg()
+    if cfg is None:
+        return [(False, "Falta la sección [supabase] en Secrets, o la URL/clave/tabla no son válidas.")]
+    steps = []
+    marker = f"__prueba_{pysecrets.token_hex(4)}"
+    stamp = datetime.now().isoformat(timespec="seconds")
+    try:
+        _remote_request(cfg, "GET", "?select=username&limit=1")
+        steps.append((True, "Lectura: la tabla responde."))
+    except OSError as e:
+        return steps + [(False, f"Lectura falló: {e}. Revisa la URL, la clave y que la tabla '{cfg['table']}' exista.")]
+    try:
+        _remote_request(cfg, "POST", "?on_conflict=username", [{"username": marker, "data": {"t": stamp}}],
+                        prefer="resolution=merge-duplicates,return=representation")
+        steps.append((True, "Escritura: se guardó un registro de prueba."))
+    except OSError as e:
+        return steps + [(False, f"Escritura falló: {e}. Usa la clave de servicio (service_role / sb_secret), no la pública.")]
+    try:
+        back = _remote_request(cfg, "GET", f"?username=eq.{marker}&select=data")
+        ok = bool(back) and back[0]["data"].get("t") == stamp
+        steps.append((ok, "Relectura: el dato guardado coincide." if ok else "Relectura: el dato guardado NO coincide."))
+    except (OSError, KeyError, TypeError, AttributeError) as e:
+        steps.append((False, f"Relectura falló: {e}"))
+    finally:
+        try:
+            _remote_request(cfg, "DELETE", f"?username=eq.{marker}", prefer="return=minimal")
+            steps.append((True, "Limpieza: el registro de prueba se borró."))
+        except OSError as e:
+            steps.append((False, f"No se pudo borrar el registro de prueba '{marker}': {e}"))
+    return steps
+
+
+def migrate_file_to_remote() -> tuple:
+    """Copia a Supabase las sucursales que existan SOLO en el archivo local. Nunca pisa lo que ya está en Supabase."""
+    cfg = _remote_cfg()
+    if cfg is None:
+        return "Supabase no está configurado.", 0
+    local = _read_file_overlay()
+    try:
+        rows = _remote_request(cfg, "GET", "?select=username") or []
+        existing = {str(r["username"]).lower() for r in rows}
+        new = [{"username": u, "data": rec} for u, rec in local.items()
+               if isinstance(rec, dict) and u not in existing and not str(u).startswith("__")]
+        if new:
+            _remote_request(cfg, "POST", "?on_conflict=username", new, prefer="resolution=merge-duplicates,return=minimal")
+    except (OSError, KeyError, TypeError) as e:
+        return f"No se pudo copiar: {e}", 0
+    cache = _db_cache()
+    with cache["lock"]:
+        cache["ts"] = 0.0
+    return None, len(new)
 
 
 def load_users() -> dict:
@@ -1082,6 +1154,11 @@ def render_login():
             submitted = st.form_submit_button("Iniciar Sesión")
 
         if submitted:
+            admin_cfg = get_admin()
+            if not storage_ready() and not (admin_cfg and username.strip().lower() == admin_cfg["username"]):
+                st.error("No se puede verificar tu acceso porque la base de datos no responde. "
+                         "Intenta de nuevo en unos minutos o avisa al administrador.")
+                return
             wait = lock_remaining(username)
             if wait > 0:
                 st.error(f"Demasiados intentos fallidos. Espera {wait} segundos.")
@@ -2728,9 +2805,16 @@ def render_admin_panel():
             st.error(f"Almacenamiento permanente configurado, pero no responde: {err_storage}")
         else:
             st.success("Almacenamiento permanente activo (Supabase): usuarios, porcentajes, montos y correos no se pierden al reiniciar.")
-        if st.button("Probar conexión con la base de datos"):
-            problem = remote_health()
-            st.error(problem) if problem else st.success("Conexión correcta.")
+        if st.button("Probar lectura y escritura en la base de datos"):
+            for ok, msg in remote_selftest():
+                (st.success if ok else st.error)(msg)
+        local_only = [u for u in _read_file_overlay() if not str(u).startswith("__")]
+        if local_only:
+            st.info(f"Hay {len(local_only)} sucursal(es) guardadas en el archivo local de esta sesión. "
+                    "Si no están en Supabase, cópialas antes de que la app se reinicie (no pisa lo que ya está en Supabase).")
+            if st.button("Copiar datos del archivo local a Supabase"):
+                err, n = migrate_file_to_remote()
+                st.error(err) if err else st.success(f"Se copiaron {n} sucursal(es) nuevas a Supabase.")
     else:
         st.info(
             "Los cambios hechos aquí se guardan en un archivo del servidor. En Streamlit Cloud ese archivo se borra "
