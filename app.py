@@ -1321,20 +1321,63 @@ def build_attendance(marks, empties) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=ATT_COLS, dtype=object)
 
 
-def review_mask(df: pd.DataFrame) -> pd.Series:
-    return pd.Series([needs_review(r) for r in df.to_dict("records")], index=df.index, dtype=bool)
+def short_day_hours(rec: dict):
+    """Horas de un día con EXACTAMENTE 2 marcas válidas (Entrada 1 y Salida 1) y nada más; None si no es ese caso."""
+    if rec.get("Nota"):
+        return None
+    e1, s1, e2, s2 = [None if is_missing(rec[c]) else int(rec[c]) for c in SLOTS]
+    if e1 is None or s1 is None or e2 is not None or s2 is not None or s1 <= e1:
+        return None
+    return (s1 - e1) / 3600
+
+
+def is_suspicious(rec: dict, two_hours) -> bool:
+    """Día con solo 2 marcas que conviene revisar.
+    two_hours: None = no revisar; 0 = todos los días con 2 marcas; >0 = solo los que duran menos de esas horas."""
+    if two_hours is None:
+        return False
+    h = short_day_hours(rec)
+    return h is not None and (two_hours <= 0 or h < two_hours)
+
+
+def marked_hours(rec: dict):
+    """Horas que suman las marcas del día (None si el día tiene problemas)."""
+    vals = [rec[c] for c in SLOTS]
+    if slot_problems(vals) or rec.get("Nota"):
+        return None
+    e1, s1, e2, s2 = [None if is_missing(v) else int(v) for v in vals]
+    return (s1 - e1 + ((s2 - e2) if e2 is not None else 0)) / 3600
+
+
+def review_two_hours():
+    """Ajuste de la interfaz: None si está apagado el chequeo de días con 2 marcas; si no, las horas mínimas."""
+    ss = st.session_state
+    return float(ss.get("rev_min_h", 3.0) or 0.0) if ss.get("rev_two", True) else None
+
+
+def review_mask(df: pd.DataFrame, two_hours=None) -> pd.Series:
+    return pd.Series([needs_review(r) or is_suspicious(r, two_hours) for r in df.to_dict("records")],
+                     index=df.index, dtype=bool)
 
 
 def apply_corrections(main: pd.DataFrame, fixes: dict) -> pd.DataFrame:
-    out = []
+    """Integra las correcciones guardadas: cambian las marcas de CUALQUIER día (con problemas o completo),
+    descartan días, o agregan días que no tenían marcas."""
+    out, seen = [], set()
     for rec in main.to_dict("records"):
-        if needs_review(rec):
-            fx = fixes.get((rec["Nombre"], rec["Fecha"]))
-            if fx:
-                if fx["drop"]:
-                    continue
-                rec = {**rec, **dict(zip(SLOTS, fx["s"])), "Nota": ""}
+        key = (rec["Nombre"], rec["Fecha"])
+        seen.add(key)
+        fx = fixes.get(key)
+        if fx:
+            if fx["drop"]:
+                continue
+            rec = {**rec, **dict(zip(SLOTS, fx["s"])), "Nota": ""}
         out.append(rec)
+    for (name, d), fx in fixes.items():  # días que no existían en el archivo y se agregaron a mano
+        if (name, d) in seen or fx["drop"] or all(v is None for v in fx["s"]):
+            continue
+        out.append({"Nombre": name, "Fecha": d, **dict(zip(SLOTS, fx["s"])),
+                    "Marcas originales": "(agregado a mano)", "Nota": ""})
     return pd.DataFrame(out, columns=ATT_COLS, dtype=object)
 
 
@@ -1353,36 +1396,146 @@ def resolve_pairs(final: pd.DataFrame):
     return pairs, pending
 
 
+def add_review_day():
+    """Callback: agrega un colaborador/fecha a la tabla de corrección (aunque tenga las 4 marcas o ninguna)."""
+    ss = st.session_state
+    name, d = ss.get("rev_name"), ss.get("rev_date")
+    if not name or d is None:
+        ss["rev_msg"] = ("error", "Elige un colaborador y una fecha.")
+        return
+    extra = ss.setdefault("review_extra", [])
+    if (name, d) in extra:
+        ss["rev_msg"] = ("ok", "Ese día ya está en la tabla de corrección.")
+        return
+    extra.append((name, d))
+    ss["rev_msg"] = ("ok", f"Se agregó {name} · {DAYS[d.weekday()]} {fmt_date(d)} a la tabla. "
+                           "Al agregar un día, las ediciones que no habías guardado se reinician: guarda antes de agregar más.")
+
+
+def clear_review_extra():
+    """Callback: quita de la tabla los días agregados a mano y descarta sus correcciones guardadas."""
+    ss = st.session_state
+    att = ss.get("attendance")
+    two_hours = review_two_hours()
+    flagged = set()
+    if att is not None:
+        flagged = {(r["Nombre"], r["Fecha"]) for r in att.to_dict("records") if needs_review(r) or is_suspicious(r, two_hours)}
+    fixes = ss.get("fixes")
+    for k in ss.get("review_extra", []):
+        if k not in flagged and fixes:
+            fixes.pop(k, None)
+    ss["review_extra"] = []
+
+
 def render_missing_marks():
-    att = st.session_state.get("attendance")
+    """Sección 01: días con marcas faltantes, días con solo 2 marcas sospechosas y buscador para corregir cualquier día."""
+    ss = st.session_state
+    att = ss.get("attendance")
     if att is None or att.empty:
         return
 
-    flagged = att[review_mask(att)]
-    if flagged.empty:
-        st.success("Todas las marcas están completas: no hay registros por corregir.")
+    # ---- Opciones de revisión
+    st.markdown("**Revisión de marcas**")
+    o1, o2 = st.columns([2, 1])
+    with o1:
+        st.toggle("Revisar también los días con solo 2 marcas", value=True, key="rev_two",
+                  help="Un día con una sola entrada y una sola salida se acepta como válido, pero puede ser un error "
+                       "(por ejemplo 1,43 h trabajadas). Actívalo para verlos en la tabla y corregirlos.")
+    with o2:
+        st.number_input("Marcar si duran menos de (horas)", min_value=0.0, max_value=24.0, step=0.5, value=3.0,
+                        key="rev_min_h", disabled=not ss.get("rev_two", True),
+                        help="Pon 0 para ver TODOS los días que tienen solo 2 marcas.")
+    two_hours = review_two_hours()
+
+    att_map = {(r["Nombre"], r["Fecha"]): r for r in att.to_dict("records")}
+    problem_keys = [k for k, r in att_map.items() if needs_review(r)]
+    short_keys = [k for k, r in att_map.items() if not needs_review(r) and is_suspicious(r, two_hours)]
+    fixes = ss.get("fixes")
+    extra = list(ss.get("review_extra", []))
+    keys = sorted(set(problem_keys) | set(short_keys) | set(extra) | set((fixes or {}).keys()),
+                  key=lambda k: (k[1], k[0].casefold()))
+
+    # ---- Buscador: corregir cualquier día
+    with st.expander("Buscar y corregir cualquier día o colaborador", expanded=bool(extra)):
+        st.caption(
+            "Elige a un colaborador y una fecha para cargarlo en la tabla de corrección, aunque tenga sus 4 marcas completas "
+            "(o ninguna ese día). Luego cambia las horas o marca Descartar y presiona Guardar correcciones."
+        )
+        names = sorted(att["Nombre"].unique(), key=str.casefold)
+        s1, s2 = st.columns(2)
+        with s1:
+            st.selectbox("Colaborador (escribe para buscar)", names, index=None, placeholder="Buscar colaborador…", key="rev_name")
+        with s2:
+            st.selectbox("Fecha", file_dates(att), format_func=lambda d: f"{DAYS[d.weekday()]} {fmt_date(d)}", key="rev_date")
+        sel_name, sel_date = ss.get("rev_name"), ss.get("rev_date")
+        if sel_name and sel_date is not None:
+            r = att_map.get((sel_name, sel_date))
+            st.caption(f"Marcas originales: {r['Marcas originales']}" if r
+                       else "Esa persona no tiene marcas ese día: puedes agregarlas a mano.")
+        b1, b2 = st.columns(2)
+        with b1:
+            st.button("Cargar en la tabla de corrección", on_click=add_review_day)
+        with b2:
+            if extra:
+                st.button("Quitar los días agregados a mano", on_click=clear_review_extra,
+                          help="Los quita de la tabla y descarta lo que hayas guardado para ellos.")
+        msg = ss.pop("rev_msg", None)
+        if msg:
+            (st.success if msg[0] == "ok" else st.error)(msg[1])
+
+    if not keys:
+        st.success("Todas las marcas están completas: no hay registros por corregir. "
+                   "Si quieres revisar o editar un día igualmente, búscalo arriba.")
         return
 
-    st.markdown("**Registros con marcas faltantes**")
+    parts = []
+    if problem_keys:
+        parts.append(f"{len(problem_keys)} con marcas faltantes o por revisar")
+    if short_keys:
+        parts.append(f"{len(short_keys)} con solo 2 marcas")
+    if extra:
+        parts.append(f"{len(extra)} agregados a mano")
+    st.markdown("**Registros por corregir**")
     st.caption(
-        f"{len(flagged)} de {len(att)} días tienen marcas faltantes o por revisar "
-        f"({flagged['Nombre'].nunique()} personas). Los {len(att) - len(flagged)} días completos no se muestran. "
+        f"En la tabla: {join_es(parts) if parts else 'días corregidos a mano'} (de {len(att)} días en el archivo). "
         "Cada día admite hasta 4 marcas: Entrada 1, Salida 1, Entrada 2 y Salida 2. "
         "La columna Marcas originales muestra las horas que venían en el archivo, ya cargadas en las columnas de la derecha. "
         "Escribe las horas como HH:MM (ej. 23:30). Completa lo que falte; si no hubo segunda jornada, deja Entrada 2 y Salida 2 vacías. "
         "Si una salida fue después de medianoche, escribe la hora normal (ej. 01:00): se entiende como del día siguiente. "
-        "Marca Descartar para ignorar todo ese día."
+        "Marca Descartar para ignorar todo ese día. Los días con solo 2 marcas no son obligatorios: si los dejas como están, se calculan igual."
     )
 
-    recs = flagged.to_dict("records")
-    base = pd.DataFrame({
-        "Nombre": [r["Nombre"] for r in recs],
-        "Fecha": [r["Fecha"] for r in recs],
-        "Marcas originales": [r["Marcas originales"] for r in recs],
-        "Problema": [problem_text(r) for r in recs],
-        **{c: pd.Series([slot_text(r[c]) for r in recs], dtype=object) for c in SLOTS},
-        "Descartar": [False] * len(recs),
-    })
+    # ---- Tabla base: se congela mientras no cambien las filas (así no se pierden ediciones al guardar)
+    sig = (tuple(keys), two_hours)
+    if ss.get("review_sig") != sig:
+        def blank_rec(k):
+            return {"Nombre": k[0], "Fecha": k[1], **{c: None for c in SLOTS}, "Marcas originales": "(sin marcas ese día)", "Nota": ""}
+
+        def reason(k, r):
+            if k not in att_map:
+                return "Sin marcas ese día (agregado a mano)"
+            if needs_review(r):
+                return problem_text(r)
+            if is_suspicious(r, two_hours):
+                return f"Solo 2 marcas y {hours_fmt(short_day_hours(r))} h trabajadas: ¿falta una jornada o se marcó por error?"
+            return "Agregado a mano para corregir" if k in extra else "Corregido a mano"
+
+        recs = [att_map.get(k) or blank_rec(k) for k in keys]
+        fx_all = fixes or {}
+        shown = [fx_all[k]["s"] if k in fx_all else [r[c] for c in SLOTS] for k, r in zip(keys, recs)]
+        ss["review_base"] = pd.DataFrame({
+            "Nombre": [r["Nombre"] for r in recs],
+            "Fecha": [r["Fecha"] for r in recs],
+            "Marcas originales": [r["Marcas originales"] for r in recs],
+            "Horas marcadas": [("" if marked_hours(r) is None else hours_fmt(marked_hours(r))) for r in recs],
+            "Problema": [reason(k, r) for k, r in zip(keys, recs)],
+            **{c: pd.Series([slot_text(v[n]) for v in shown], dtype=object) for n, c in enumerate(SLOTS)},
+            "Descartar": [bool(fx_all.get(k, {}).get("drop", False)) for k in keys],
+        })
+        ss["review_keys"] = list(keys)
+        ss["review_sig"] = sig
+        ss["review_ver"] = ss.get("review_ver", 0) + 1
+    base, row_keys = ss["review_base"], ss["review_keys"]
 
     status_box = st.container()  # el estado (pendientes) se muestra ARRIBA de la tabla, donde se ve sin desplazarse
     # Texto HH:MM (no TimeColumn): una columna de hora totalmente vacía no tiene tipo y Streamlit pierde lo que se escribe.
@@ -1396,15 +1549,16 @@ def render_missing_marks():
     with st.form("fix_form"):
         edited = st.data_editor(
             base,
-            key="fix_editor",
+            key=f"fix_editor_{ss['review_ver']}",  # clave nueva cada vez que cambian las filas: nunca mezcla ediciones
             hide_index=True,
             num_rows="fixed",
             width="stretch",
-            disabled=["Nombre", "Fecha", "Marcas originales", "Problema"],
+            disabled=["Nombre", "Fecha", "Marcas originales", "Horas marcadas", "Problema"],
             column_config={
                 "Fecha": st.column_config.DateColumn("Fecha", format="DD-MM-YYYY"),
                 "Marcas originales": st.column_config.TextColumn("Marcas originales", help="Horas que venían en el archivo."),
-                "Problema": st.column_config.TextColumn("Problema detectado"),
+                "Horas marcadas": st.column_config.TextColumn("Horas marcadas", help="Horas que suman las marcas originales del día."),
+                "Problema": st.column_config.TextColumn("Motivo de revisión"),
                 **time_cfg,
                 "Descartar": st.column_config.CheckboxColumn("Descartar", help="Ignora todo ese día en el cálculo."),
             },
@@ -1415,33 +1569,37 @@ def render_missing_marks():
         # La clave sale de la fila ORIGINAL (misma posición), no de lo que devuelva el editor.
         new_fixes, invalid = {}, []
         for pos, (_idx, row) in enumerate(edited.iterrows()):
-            src = recs[pos]
+            name, d = row_keys[pos]
             parsed = []
             for c in SLOTS:
                 raw = row[c]
                 val = parse_time(raw)
                 if val is None and not is_missing(raw) and str(raw).strip():
-                    invalid.append(f"{src['Nombre']} ({c}: «{raw}»)")
+                    invalid.append(f"{name} ({c}: «{raw}»)")
                 parsed.append(val)
-            new_fixes[(src["Nombre"], to_date(src["Fecha"]))] = {
+            new_fixes[(name, to_date(d))] = {
                 "s": normalize_slots(parsed),
                 "drop": bool(row["Descartar"]),
             }
-        st.session_state["fixes"] = new_fixes
-        st.session_state["fix_invalid"] = invalid
+        ss["fixes"] = new_fixes
+        ss["fix_invalid"] = invalid
 
-    fixes = st.session_state.get("fixes")
+    fixes = ss.get("fixes")
     with status_box:
-        if st.session_state.get("fix_invalid"):
+        if ss.get("fix_invalid"):
             st.error("No pude leer estas horas (usa el formato HH:MM, por ejemplo 23:30): "
-                     + "; ".join(st.session_state["fix_invalid"][:10]))
+                     + "; ".join(ss["fix_invalid"][:10]))
         if fixes is None:
-            st.info("Aún no guardas correcciones. Completa las horas en la tabla y presiona Guardar correcciones.")
+            if problem_keys:
+                st.info("Aún no guardas correcciones. Completa las horas en la tabla y presiona Guardar correcciones.")
+            else:
+                st.info("No hay marcas faltantes. Los días de la tabla son opcionales: si los dejas como están, "
+                        "se calculan tal como vienen del archivo.")
         else:
             _, pending = resolve_pairs(apply_corrections(att, fixes))
             if pending:
                 st.warning(
-                    f"Quedan {len(pending)} días sin resolver de {len(recs)}. "
+                    f"Quedan {len(pending)} días sin resolver de {len(row_keys)}. "
                     "Complétalos en la tabla de abajo (o márcalos como Descartar) y vuelve a guardar. "
                     "Esta es la lista de lo que falta:"
                 )
@@ -2415,9 +2573,10 @@ def render_save_emails(owner: str, edited: pd.DataFrame):
 
 def reset_tool_state():
     for k in ("file_sig", "file_info", "attendance", "fixes", "adjustments", "replacements", "emails", "workers_df", "workers_owner",
-              "result", "result_sig", "workers_editor", "fix_editor", "person_view"):
+              "result", "result_sig", "workers_editor", "fix_editor", "person_view",
+              "review_extra", "review_base", "review_keys", "review_sig", "review_ver", "fix_invalid"):
         st.session_state.pop(k, None)
-    for k in [k for k in st.session_state if str(k).startswith(("mixdays_", "adj_", "rep_", "mail_"))]:
+    for k in [k for k in st.session_state if str(k).startswith(("mixdays_", "adj_", "rep_", "mail_", "rev_", "fix_editor_"))]:
         st.session_state.pop(k, None)
 
 
@@ -2672,12 +2831,16 @@ def render_tool(user: dict):
                     raise ValueError("Elige la Segunda Área de: " + ", ".join(mixed_errors) + ".")
                 pcts = {a: v / 100 for a, v in pcts_vals.items()}
                 result = compute(pairs, areas, modes, cut_sec, tips, pcts, bachero_vals, adjustments, extra_hours)
-                incomplete_keys = [
-                    (r["Nombre"], r["Fecha"])
-                    for r in attendance[review_mask(attendance)].to_dict("records")
-                ]
-                n_drop = sum(1 for k in incomplete_keys if fixes.get(k, {}).get("drop"))
-                n_fix = sum(1 for k in incomplete_keys if k in fixes and not fixes[k]["drop"])
+                att_map = {(r["Nombre"], r["Fecha"]): r for r in attendance.to_dict("records")}
+                n_drop = sum(1 for fx in fixes.values() if fx["drop"])
+                n_fix = 0
+                for k, fx in fixes.items():
+                    if fx["drop"]:
+                        continue
+                    r = att_map.get(k)
+                    original = [None if is_missing(r[c]) else int(r[c]) for c in SLOTS] if r else [None] * 4
+                    if r is None or needs_review(r) or fx["s"] != original:
+                        n_fix += 1
                 if n_fix or n_drop:
                     result["warnings"].insert(0, f"Se integraron {n_fix} días corregidos a mano y se descartaron {n_drop}.")
                 st.session_state["result"] = result
